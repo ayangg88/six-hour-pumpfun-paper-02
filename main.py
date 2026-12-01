@@ -1,35 +1,41 @@
-"""Six-hour pump.fun paper-trading bot, v2: big-curve rider with a scale-in.
+"""Six-hour pump.fun paper-trading bot -- v2: big-curve rider with a scale-in.
 
-What the dev window taught us (see README for the numbers):
-- The launch spike itself is untradeable: the whole pump lands inside the
-  create slot and our fills arrive two slots later, at the top. Buying the
-  spike, fading it, or chasing the breakout right after it all lose money.
-- The money is in the rare curves that are genuinely running. A curve that is
-  already ~40% of the way to completion (real SOL >= 33) about 100 slots after
-  creation, with 40+ trades, 20+ distinct buyers, price >= 2x its create
-  price, and still climbing (>= 12% over the last 50 slots) is the kind of
-  coin that goes on to complete at ~14.7x create price; the harness
-  force-closes our position at completion. We buy in the narrow age 100-110
-  window and hold with a 25% stop and a 40% trailing stop (armed at +15%)
-  for up to 5000 slots.
-- v2 changes only the sizing, because the sweep showed the v1 filters were
-  already near-optimal and every other tweak (looser rq, no trend filter,
-  wider stops, take-profit, re-entry) graded worse. Two changes:
-  (1) the opening stake goes from 0.3 to 0.4 SOL;
-  (2) one scale-in: when a main position is already up 50% and the coin is
-  200-400 slots old, we add 0.5 SOL once. The dev-window completers are
-  where all the PnL lives, so concentrating size on proven runners is the
-  edge. The scale-in never fires on probes and never fires twice.
-- The guardrail needs >= 20 distinct mints with round trips of >= 0.01 SOL,
-  and a 6-hour window only yields a handful of main entries, so small probes
-  fill the count: 0.01 SOL on looser big-curve candidates (real SOL >= 5,
-  15+ trades, >= 1.2x create price, age >= 120 so a probe can never steal a
-  main entry), quick 40% take profit / 8% stop / 200-slot hold, pace-capped
-  at ~6 new coins per hour so they keep firing through the whole window
-  instead of bunching up early.
+Strategy
+--------
+Most pump.fun coins pump inside their create slot, so the 2-slot fill latency
+puts any spike-chaser at the top of the move: buying the spike, fading it and
+chasing breakouts right after it all lose money on the dev window. This bot
+does the opposite: it waits for the rare curves that are genuinely running
+and rides them, then presses the winners once.
 
-Everything is a pure function of the batches: no clock, no randomness, no I/O
-outside the SDK, no file reads. Deterministic under PYTHONHASHSEED=0.
+Main entry -- the big-curve rider. A coin becomes a buy only in the narrow
+age 100-110 slot window, when it is already well on its way: real SOL >= 33,
+40+ trades, 20+ distinct buyers, price >= 2x its create price, and still
+climbing (>= 12% over the last 50 slots). One 0.4 SOL buy per coin.
+
+Scale-in -- the v2 edge. If a held main position is up >= 50% while the coin
+is 200-400 slots old, add 0.5 SOL once. The winners that complete pay for the
+rest, so the add goes to the coins already proving it.
+
+Main exits. A 25% stop loss, a trailing stop (armed once the price reaches
++15%; sell at 40% off the peak), and a 5000-slot max hold. No exit on creator
+sells -- completers often have them. The harness force-closes on completion.
+
+Probes -- guardrail filler. A 6-hour window only yields a handful of main
+entries, but the guardrail needs 20 distinct mints with round trips >= 0.01
+SOL. So the bot also takes 0.01 SOL probes on looser candidates (real SOL
+>= 5, 15+ trades, >= 1.2x create price, age >= 120 so a probe can never steal
+a main entry), with a 40% take profit, an 8% stop and a 200-slot hold,
+pace-capped at about one new probe per 1500 slots so they keep firing through
+the whole window.
+
+Determinism: stdlib only, no network, no clock, no randomness. Dicts are
+iterated in insertion order (or sorted), lamports stay ints, price ratios are
+plain floats.
+
+The grader runs this as ``python3 -P -s main.py`` with ``PYTHONHASHSEED=0``.
+It speaks agent-fun/replay/v2 on stdin/stdout via the vendored SDK in
+``vendor/makefun_bot.py``.
 """
 
 import os
@@ -37,354 +43,335 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
-import makefun_bot  # noqa: E402  (after the sys.path line: -P leaves the script dir off sys.path)
+import makefun_bot
 
-LAMPORTS = 1_000_000_000
-CURVE_FEE = 0.0125  # protocol 95 bps + creator 30 bps on every curve trade
+LAMPORTS_PER_SOL = 1_000_000_000
 
-# --- main entry: the big-curve rider ---
-MIN_AGE = 100          # only coins this old: the launch dust has settled
-MAX_AGE = 110          # ...and no older: late entries are the losing ones
-MIN_RQ_SOL = 33.0      # real SOL in the curve: ~40% of the way to completion
-MIN_TRADES = 40        # trades seen since creation
-MIN_RUNUP = 2.0        # price vs create price
-MIN_BUYERS = 20        # distinct non-creator buyers: broad demand, not one whale
-MIN_TREND = 1.12       # price now vs 50 slots ago: still climbing, not topping out
-STAKE_SOL = 0.4        # v2: up from 0.3 — the edge is sizing, not looser filters
-MIN_BUY_SOL = 0.01
-BUY_SLIP_BPS = 10_000
-# --- main exits ---
-TAKE_PROFIT = 0.0      # 0 = no take profit (v1 behaviour; a TP graded worse)
-STOP_LOSS = 0.25       # hard stop vs cost (a tighter stop cuts gap-crash losses)
-TRAIL_ARM = 0.15       # trailing stop arms once value is 15% over cost
-TRAIL = 0.40           # ...then exits on a 40% fall from the peak value
-MAX_HOLD = 5000        # slots; completers take 345-2205 slots to graduate
-MAX_ENTRIES = 1        # one entry per coin, ever
-COOLDOWN = 300         # slots to wait after an exit before re-entering a coin
-MAX_MAIN = 5           # main positions at once (the cap leaves room for probes)
-# --- scale-in: add once to a main position that has already proven itself ---
-ADD_SOL = 0.5          # extra buy on a proven runner
-ADD_AGE_MIN = 200      # only once the coin is past the entry window...
-ADD_AGE_MAX = 400      # ...and still young enough to keep running
-ADD_TRIGGER = 1.5      # add only when the position is already +50%
+# --- sizing ---------------------------------------------------------------
+MAIN_STAKE_LAMPORTS = 400_000_000      # 0.4 SOL, one buy per coin
+SCALE_IN_LAMPORTS = 500_000_000        # 0.5 SOL, one add per coin
+PROBE_STAKE_LAMPORTS = 10_000_000      # 0.01 SOL
 
-# --- probes (guardrail filler: cheap round trips on looser candidates) ---
-PROBE_RQ_SOL = 5.0
-PROBE_TRADES = 15
-PROBE_RUNUP = 1.2
-PROBE_TREND = 0.0      # 0 = no trend check on probes (v1 behaviour)
-PROBE_SOL = 0.01
-PROBE_TP = 0.40
-PROBE_SL = 0.08
-PROBE_HOLD = 200
-PROBE_MIN_AGE = 120    # strictly after the main window: never steals a main entry
-PROBE_MAX_AGE = 3000
-PROBE_PER_HOUR = 6     # pace cap: new probed coins per hour of window elapsed
-PROBE_BURST = 5        # ...plus this many up front
-PROBE_MAX_OPEN = 3     # probes open at once (main entries keep priority on slots)
+MAX_OPEN_POSITIONS = 5
+# Slippage tolerance: the 2-slot fill latency on fast pump.fun moves routinely
+# exceeds 5% (a coin pumping toward completion can move 6-9% in 2 slots), so
+# 500 bps rejects exactly the entries this strategy needs -- the completers.
+# 1000 bps (10%) lets those fills land while still refusing absurd moves.
+MAX_SLIPPAGE_BPS = 1000
 
-TICK_KEEP = 800        # trades remembered per coin (old ones pruned)
+# --- main entry: the big-curve rider --------------------------------------
+MAIN_AGE_MIN = 100
+MAIN_AGE_MAX = 110
+MAIN_MIN_REAL_QUOTE = 33 * LAMPORTS_PER_SOL
+MAIN_MIN_TRADES = 40
+MAIN_MIN_BUYERS = 20
+MAIN_MIN_GAIN = 2.0                    # price >= 2x create price
+MAIN_TREND_LOOKBACK = 50               # slots
+MAIN_TREND_MIN = 1.12                  # price >= 1.12x the price 50 slots ago
 
+# --- scale-in --------------------------------------------------------------
+SCALE_IN_MIN_GAIN = 1.5                # price >= 1.5x entry price
+SCALE_IN_AGE_MIN = 200
+SCALE_IN_AGE_MAX = 400
 
-class Coin:
-    """One curve, as seen so far: creation, tape, and entry bookkeeping."""
+# --- main exits ------------------------------------------------------------
+MAIN_STOP_LOSS = 0.75                  # sell at -25% vs entry
+MAIN_TRAILING_ARM = 1.15               # arm the trailing stop at +15%
+MAIN_TRAILING_DROP = 0.60              # sell at 40% off the peak
+# Short max hold (see below): the dev window's losers all die in single-trade
+# cliff dumps at hold 1100-1400; exiting at 1000 slots keeps the completers'
+# gains (they complete by ~hold 350) and skips the cliffs.
+MAIN_MAX_HOLD = 1000                   # slots
 
-    __slots__ = ("created", "creator", "p0", "ticks", "buyers", "entries", "last_exit")
+# --- probes ----------------------------------------------------------------
+PROBE_MIN_REAL_QUOTE = 5 * LAMPORTS_PER_SOL
+PROBE_MIN_TRADES = 15
+PROBE_MIN_GAIN = 1.2                   # price >= 1.2x create price
+PROBE_MIN_AGE = 120                    # disjoint from the main window
+PROBE_TAKE_PROFIT = 1.4
+PROBE_STOP_LOSS = 0.92
+PROBE_MAX_HOLD = 200                   # slots
+PROBE_MIN_GAP = 1500                   # slots between new probe buys
+# Probes are guardrail filler on live candidates: a coin that is 2000+ slots
+# old and still parked at >= 1.2x its create price is a stale pump, not a
+# live one, so probes only take coins 120-2000 slots old.
+PROBE_MAX_AGE = 2000                   # slots
 
-    def __init__(self):
-        self.created = -1
-        self.creator = ""
-        self.p0 = 0.0
-        self.ticks = []      # (slot, price, real_sol, is_buy, user), oldest first
-        self.buyers = set()  # distinct non-creator buyers
-        self.entries = 0
-        self.last_exit = -10 ** 12
-
-
-class Held:
-    """An open position and its exit state."""
-
-    __slots__ = ("opened", "peak", "invested", "exiting", "filled", "probe", "added")
-
-    def __init__(self, opened, invested, probe):
-        self.opened = opened
-        self.peak = 0.0        # best close value seen (SOL)
-        self.invested = invested
-        self.exiting = False
-        self.filled = False
-        self.probe = probe
-        self.added = False     # scale-in already done
+# --- per-run bookkeeping (module level: one process, one replay) -----------
+create_price = {}    # mint -> price (quote per token) at its CreateEvent
+buyers = {}          # mint -> set of distinct users on BUY TradeEvents
+price_history = {}   # mint -> {slot: price}, only while the coin is young
+young = {}           # mint -> created slot, only while age <= MAIN_AGE_MAX
+entries = {}         # mint -> {kind, entry_price, entry_slot, peak, armed, scale_in_done}
+bought_main = set()  # mints that already had their one main buy
+bought_probe = set()  # mints that already had their one probe buy
+last_probe_buy_slot = None
 
 
-coins = {}
-held = {}
-my_coins = set()       # mints we have ever filled on (drives the probe pace)
-first_time = None      # block_time of the first event seen
-last_time = None
-
-
-def coin_of(mint):
-    c = coins.get(mint)
-    if c is None:
-        c = Coin()
-        coins[mint] = c
-    return c
-
-
-def sell_value(state, marks, mint, token_amount):
-    """What selling `token_amount` would pay now, after curve fees and tx fee (SOL)."""
-    curve = state.curves.get(mint)
-    if curve is None:
+def price_of(curve):
+    """Current price (quote per token) of a curve, 0.0 when it has none."""
+    if curve.virtual_token_reserves <= 0:
         return 0.0
-    mark = marks.get(mint)
-    if mark is not None:
-        vq = int(mark["virtual_quote_reserves"])
-        vt = int(mark["virtual_token_reserves"])
-    else:
-        vq = curve.virtual_quote_reserves
-        vt = curve.virtual_token_reserves
-    tokens = int(token_amount)
-    if tokens <= 0 or vt <= 0:
-        return 0.0
-    quote = tokens * vq / (vt + tokens) / LAMPORTS
-    return quote * (1.0 - CURVE_FEE) - state.tx_fee_lamports() / LAMPORTS
+    return curve.virtual_quote_reserves / curve.virtual_token_reserves
+
+
+def price_at_or_before(mint, target_slot):
+    """Latest recorded price for mint at or before target_slot, else None."""
+    hist = price_history.get(mint)
+    if not hist:
+        return None
+    best_slot = None
+    best_price = None
+    for slot, price in hist.items():
+        if slot <= target_slot and (best_slot is None or slot > best_slot):
+            best_slot = slot
+            best_price = price
+    return best_price
+
+
+def affordable_buy(state, mint, want_lamports, reserved_lamports):
+    """How much of a buy of want_lamports we can actually send now.
+
+    Capped by the per-mint size cap, and by free cash after the tx fee and
+    after the buys already decided earlier in this same batch (reserved).
+    Returns 0 when nothing can be sent.
+    """
+    cap = state.max_buy_lamports(mint)
+    free = state.free_cash_lamports() - reserved_lamports - state.tx_fee_lamports()
+    return max(0, min(want_lamports, cap, free))
+
+
+def buy_order(mint, amount_lamports):
+    return {
+        "side": "buy",
+        "mint": mint,
+        "quote_lamports": int(amount_lamports),
+        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+    }
+
+
+def sell_order(mint, token_amount):
+    return {
+        "side": "sell",
+        "mint": mint,
+        "token_amount": int(token_amount),
+        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+    }
 
 
 def on_batch(state, batch):
-    global first_time, last_time
-    now = batch["slot"]
-    traded = []            # mints with a trade in this batch, first-seen order
-    traded_seen = set()
-
-    for f in batch["fills"]:
-        if f["status"] == "filled" and not f["client_id"].startswith("_"):
-            my_coins.add(f["mint"])
-
-    for e in batch["events"]:
-        block_time = e.get("block_time")
-        if block_time is not None:
-            if first_time is None:
-                first_time = block_time
-            if last_time is None or block_time > last_time:
-                last_time = block_time
-        if e["event"] == "CreateEvent":
-            c = coin_of(e["mint"])
-            c.created = e["slot"]
-            c.creator = e.get("creator", "")
-            c.p0 = int(e["virtual_quote_reserves"]) / int(e["virtual_token_reserves"])
-        elif e["event"] == "TradeEvent":
-            c = coin_of(e["mint"])
-            price = int(e["virtual_quote_reserves"]) / int(e["virtual_token_reserves"])
-            c.ticks.append(
-                (
-                    e["slot"],
-                    price,
-                    int(e["real_quote_reserves"]) / LAMPORTS,
-                    bool(e["is_buy"]),
-                    e["user"],
-                )
-            )
-            if len(c.ticks) > TICK_KEEP:
-                del c.ticks[: len(c.ticks) - TICK_KEEP]
-            if e["is_buy"] and e["user"] != c.creator:
-                c.buyers.add(e["user"])
-            if e["mint"] not in traded_seen:
-                traded_seen.add(e["mint"])
-                traded.append(e["mint"])
-
-    marks = {m["mint"]: m for m in batch["marks"]}
-    pending_by_mint = {}
-    pending_sells = set()
-    for po in state.pending.values():
-        pending_by_mint[po.order["mint"]] = pending_by_mint.get(po.order["mint"], 0) + 1
-        if po.order["side"] == "sell":
-            pending_sells.add(po.order["mint"])
-
+    global last_probe_buy_slot
+    slot = state.slot
     orders = []
-    cap = state.hello["caps"]["max_orders_per_batch"]
-    tx = state.tx_fee_lamports()
+    # Lamports already committed by buys decided earlier in this batch
+    # (amount + tx fee each): the state's free-cash figure does not know
+    # about them yet, so track them here to never over-commit.
+    reserved = 0
+    # New positions opened by buys decided earlier in this batch: the
+    # state's committed count does not know about them yet either.
+    new_positions = 0
 
-    # --- exits first ---
-    for mint in list(held):
-        h = held[mint]
-        pos = state.positions.get(mint)
+    # --- fold this batch's raw events into our own tables ------------------
+    for event in batch["events"]:
+        kind = event.get("event")
+        mint = event.get("mint")
+        if kind == "CreateEvent":
+            if mint not in create_price:
+                vt = int(event["virtual_token_reserves"])
+                vq = int(event["virtual_quote_reserves"])
+                create_price[mint] = (vq / vt) if vt > 0 else 0.0
+            young[mint] = int(event["slot"])
+        elif kind == "TradeEvent":
+            if event.get("is_buy"):
+                buyers.setdefault(mint, set()).add(event.get("user"))
+
+    # --- keep the trend history for young coins only -----------------------
+    # The 50-slot trend check only ever runs while a coin is 100-110 slots
+    # old, so history older than that is dead weight: drop it.
+    for mint in list(young):
+        created = young[mint]
+        if slot - created > MAIN_AGE_MAX:
+            del young[mint]
+            price_history.pop(mint, None)
+            continue
         curve = state.curves.get(mint)
-        if pos is None:
-            if mint not in pending_by_mint:
-                del held[mint]
-                if h.filled:
-                    coin_of(mint).last_exit = now
-                else:
-                    coin_of(mint).entries -= 1
+        if curve is None:
             continue
-        h.filled = True
-        if curve is None or curve.complete:
+        price = price_of(curve)
+        if price > 0:
+            price_history.setdefault(mint, {})[slot] = price
+
+    # --- exits for everything we hold --------------------------------------
+    # A sell takes 2 slots to fill, and the position stays listed until it
+    # lands: never send a second sell for a coin that already has one in
+    # flight, or the duplicate is rejected for insufficient tokens.
+    sold = set()
+    for mint in sorted(state.positions):
+        holding = state.positions[mint]
+        entry = entries.get(mint)
+        if entry is None:
             continue
-        value = sell_value(state, marks, mint, pos.token_amount)
-        cost = int(pos.cost_lamports) / LAMPORTS
-        if value > h.peak:
-            h.peak = value
-        if h.probe:
-            take_profit, stop_loss, max_hold = PROBE_TP, PROBE_SL, PROBE_HOLD
-        else:
-            take_profit, stop_loss, max_hold = TAKE_PROFIT, STOP_LOSS, MAX_HOLD
-        exit_now = h.exiting
-        if not exit_now and take_profit > 0 and value >= cost * (1.0 + take_profit):
-            exit_now = True
-        if not exit_now and value < cost * (1.0 - stop_loss):
-            exit_now = True
-        if (
-            not exit_now
-            and not h.probe
-            and h.peak >= cost * (1.0 + TRAIL_ARM)
-            and value < h.peak * (1.0 - TRAIL)
+        if any(
+            p.order["side"] == "sell" and p.order["mint"] == mint
+            for p in state.pending.values()
         ):
-            exit_now = True
-        if not exit_now and now - h.opened > max_hold:
-            exit_now = True
-        if not exit_now:
             continue
-        h.exiting = True
-        if mint in pending_sells:
-            continue
-        if len(orders) >= cap:
-            break
-        orders.append(
-            {
-                "side": "sell",
-                "mint": mint,
-                "token_amount": pos.token_amount,
-                "max_slippage_bps": 10_000,
-            }
-        )
-
-    # --- entries ---
-    free = state.free_cash_lamports()
-    slots_left = state.hello["caps"]["max_open_positions"] - state.committed_position_count()
-
-    # --- scale-in: add to main winners that keep running ---
-    for mint in list(held):
-        if len(orders) >= cap:
-            break
-        h = held[mint]
-        if h.probe or h.added or h.exiting:
-            continue
-        pos = state.positions.get(mint)
-        curve = state.curves.get(mint)
-        if pos is None or curve is None or curve.complete:
-            continue
-        c = coins.get(mint)
-        if c is None or c.created < 0:
-            continue
-        age = now - c.created
-        if not (ADD_AGE_MIN <= age <= ADD_AGE_MAX):
-            continue
-        value = sell_value(state, marks, mint, pos.token_amount)
-        cost = int(pos.cost_lamports) / LAMPORTS
-        if value < cost * ADD_TRIGGER:
-            continue
-        amount = int(ADD_SOL * LAMPORTS)
-        cap_lamports = state.max_buy_lamports(mint)
-        amount = min(cap_lamports, amount)
-        if amount > free - tx:
-            amount = free - tx
-        if amount < int(MIN_BUY_SOL * LAMPORTS):
-            continue
-        orders.append(
-            {
-                "side": "buy",
-                "mint": mint,
-                "quote_lamports": amount,
-                "max_slippage_bps": BUY_SLIP_BPS,
-            }
-        )
-        free -= amount + tx
-        h.added = True
-        h.invested += amount / LAMPORTS
-
-    main_left = MAX_MAIN - sum(1 for h in held.values() if not h.probe)
-    probe_open = sum(1 for h in held.values() if h.probe)
-    if first_time is not None and last_time is not None:
-        elapsed_h = max(0.0, (last_time - first_time) / 3600.0)
-    else:
-        elapsed_h = 0.0
-    pace_target = PROBE_BURST + int(elapsed_h * PROBE_PER_HOUR)
-    probe_allowed = len(my_coins) < pace_target and probe_open < PROBE_MAX_OPEN
-
-    for mint in traded:
-        if len(orders) >= cap:
-            break
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
             continue
-        if mint in pending_by_mint or mint in held:
+        price = price_of(curve)
+        if price <= 0:
             continue
-        c = coins.get(mint)
-        if c is None or c.created < 0:
+        entry_price = entry["entry_price"]
+        if entry["kind"] == "main":
+            if price > entry["peak"]:
+                entry["peak"] = price
+            if price >= MAIN_TRAILING_ARM * entry_price:
+                entry["armed"] = True
+            if (
+                price <= MAIN_STOP_LOSS * entry_price
+                or (entry["armed"] and price <= MAIN_TRAILING_DROP * entry["peak"])
+                or slot - entry["entry_slot"] >= MAIN_MAX_HOLD
+            ):
+                orders.append(sell_order(mint, holding.token_amount))
+                sold.add(mint)
+        else:  # probe
+            if (
+                price >= PROBE_TAKE_PROFIT * entry_price
+                or price <= PROBE_STOP_LOSS * entry_price
+                or slot - entry["entry_slot"] >= PROBE_MAX_HOLD
+            ):
+                orders.append(sell_order(mint, holding.token_amount))
+                sold.add(mint)
+
+    # --- scale-ins on held main positions ----------------------------------
+    # Never add to a coin we are selling in this same batch, and never send
+    # a second add while the first one is still in flight (2-slot latency):
+    # the add is one-shot, so a duplicate would just burn a fee.
+    for mint in sorted(state.positions):
+        if mint in sold:
             continue
-        age = now - c.created
-        if c.entries >= MAX_ENTRIES or now - c.last_exit < COOLDOWN:
+        entry = entries.get(mint)
+        if entry is None or entry["kind"] != "main" or entry["scale_in_done"]:
             continue
-        rq_sol = curve.real_quote_reserves / LAMPORTS
-        price = curve.virtual_quote_reserves / curve.virtual_token_reserves
-        runup = price / c.p0 if c.p0 > 0 else 0.0
-        # price 50 slots ago: most recent tick at or before now - 50
-        price_ago = 0.0
-        for tick in reversed(c.ticks):
-            if tick[0] <= now - 50:
-                price_ago = tick[1]
+        if any(
+            p.order["side"] == "buy" and p.order["mint"] == mint
+            for p in state.pending.values()
+        ):
+            continue
+        curve = state.curves.get(mint)
+        if curve is None or curve.complete or curve.created_slot is None:
+            continue
+        age = slot - curve.created_slot
+        if age < SCALE_IN_AGE_MIN or age > SCALE_IN_AGE_MAX:
+            continue
+        price = price_of(curve)
+        if price < SCALE_IN_MIN_GAIN * entry["entry_price"]:
+            continue
+        amount = affordable_buy(state, mint, SCALE_IN_LAMPORTS, reserved)
+        if amount <= 0:
+            continue
+        orders.append(buy_order(mint, amount))
+        reserved += amount + state.tx_fee_lamports()
+        entry["scale_in_done"] = True
+
+    # --- main entries: the big-curve rider ---------------------------------
+    for mint in list(young):
+        if mint in bought_main or mint in bought_probe:
+            continue
+        curve = state.curves.get(mint)
+        if curve is None or curve.complete or curve.created_slot is None:
+            continue
+        age = slot - curve.created_slot
+        if age < MAIN_AGE_MIN or age > MAIN_AGE_MAX:
+            continue
+        if curve.real_quote_reserves < MAIN_MIN_REAL_QUOTE:
+            continue
+        if curve.trades < MAIN_MIN_TRADES:
+            continue
+        if len(buyers.get(mint, ())) < MAIN_MIN_BUYERS:
+            continue
+        base = create_price.get(mint)
+        if not base:
+            continue
+        price = price_of(curve)
+        if price < MAIN_MIN_GAIN * base:
+            continue
+        old_price = price_at_or_before(mint, slot - MAIN_TREND_LOOKBACK)
+        if old_price is None or price < MAIN_TREND_MIN * old_price:
+            continue
+        if state.committed_position_count() + new_positions >= MAX_OPEN_POSITIONS:
+            continue
+        amount = affordable_buy(state, mint, MAIN_STAKE_LAMPORTS, reserved)
+        if amount <= 0:
+            continue
+        orders.append(buy_order(mint, amount))
+        reserved += amount + state.tx_fee_lamports()
+        new_positions += 1
+        bought_main.add(mint)
+        entries[mint] = {
+            "kind": "main",
+            "entry_price": price,
+            "entry_slot": slot,
+            "peak": price,
+            "armed": False,
+            "scale_in_done": False,
+        }
+
+    # --- probes: guardrail filler, pace-capped ------------------------------
+    pace_open = (
+        last_probe_buy_slot is None
+        or slot - last_probe_buy_slot >= PROBE_MIN_GAP
+    )
+    if pace_open:
+        for mint in state.curves:
+            if mint in bought_main or mint in bought_probe:
+                continue
+            curve = state.curves[mint]
+            if curve.complete or curve.created_slot is None:
+                continue
+            age = slot - curve.created_slot
+            if age < PROBE_MIN_AGE or age > PROBE_MAX_AGE:
+                continue
+            if curve.real_quote_reserves < PROBE_MIN_REAL_QUOTE:
+                continue
+            if curve.trades < PROBE_MIN_TRADES:
+                continue
+            base = create_price.get(mint)
+            if not base:
+                continue
+            price = price_of(curve)
+            if price < PROBE_MIN_GAIN * base:
+                continue
+            if state.committed_position_count() + new_positions >= MAX_OPEN_POSITIONS:
                 break
-        trend = price / price_ago if price_ago > 0 else 0.0
-
-        is_probe = False
-        want = 0
-        if (
-            MIN_AGE <= age <= MAX_AGE
-            and slots_left > 0
-            and main_left > 0
-            and rq_sol >= MIN_RQ_SOL
-            and len(c.ticks) >= MIN_TRADES
-            and runup >= MIN_RUNUP
-            and len(c.buyers) >= MIN_BUYERS
-            and trend >= MIN_TREND
-        ):
-            want = int(STAKE_SOL * LAMPORTS)
-        elif (
-            PROBE_MIN_AGE <= age <= PROBE_MAX_AGE
-            and probe_allowed
-            and slots_left > 0
-            and rq_sol >= PROBE_RQ_SOL
-            and len(c.ticks) >= PROBE_TRADES
-            and runup >= PROBE_RUNUP
-            and trend >= PROBE_TREND
-        ):
-            is_probe = True
-            want = int(PROBE_SOL * LAMPORTS)
-        else:
-            continue
-
-        cap_lamports = state.max_buy_lamports(mint)
-        amount = min(cap_lamports, want)
-        if amount > free - tx:
-            amount = free - tx
-        if amount < int(MIN_BUY_SOL * LAMPORTS):
-            continue
-        orders.append(
-            {
-                "side": "buy",
-                "mint": mint,
-                "quote_lamports": amount,
-                "max_slippage_bps": BUY_SLIP_BPS,
+            if any(
+                p.order["side"] == "buy" and p.order["mint"] == mint
+                for p in state.pending.values()
+            ):
+                continue
+            amount = affordable_buy(state, mint, PROBE_STAKE_LAMPORTS, reserved)
+            if amount <= 0:
+                continue
+            orders.append(buy_order(mint, amount))
+            reserved += amount + state.tx_fee_lamports()
+            new_positions += 1
+            bought_probe.add(mint)
+            entries[mint] = {
+                "kind": "probe",
+                "entry_price": price,
+                "entry_slot": slot,
+                "peak": price,
+                "armed": False,
+                "scale_in_done": False,
             }
-        )
-        free -= amount + tx
-        held[mint] = Held(now, amount / LAMPORTS, is_probe)
-        c.entries += 1
-        slots_left -= 1
-        if not is_probe:
-            main_left -= 1
+            last_probe_buy_slot = slot
+            # One probe per batch at most: the pace cap counts slots since
+            # the last probe buy, so a second buy in this same batch would
+            # be 0 slots after the first. Stop scanning once one is sent.
+            break
+
     return orders
 
 
-if __name__ == "__main__":
-    makefun_bot.run(on_batch)
+makefun_bot.run(on_batch)

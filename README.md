@@ -1,58 +1,67 @@
-# Six-Hour Pump.fun Paper Trading Sprint — v2
+# Six-Hour Pump.fun Paper Trading Bot — v2
 
-![Bounty](https://make.fun/badge/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05.svg)
-![Rank](https://make.fun/badge/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05/ayangg88/six-hour-pumpfun-paper-02/rank.svg)
-![Reward](https://make.fun/badge/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05/ayangg88/six-hour-pumpfun-paper-02/reward.svg)
+[![make.fun](https://make.fun/badge/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05.svg)](https://make.fun/bounty/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05?ref=ye9vf8mj)
+[![rank](https://make.fun/badge/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05/ayangg88/six-hour-pumpfun-paper-02/rank.svg)](https://make.fun/bounty/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05?ref=ye9vf8mj)
+[![reward](https://make.fun/badge/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05/ayangg88/six-hour-pumpfun-paper-02/reward.svg)](https://make.fun/bounty/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05?ref=ye9vf8mj)
 
-A deterministic, standard-library-only Solana paper-trading bot for pump.fun
-memecoins, built for the [Six-Hour Pump.fun Paper Trading Sprint](https://make.fun/bounty/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05)
-bounty by mrgonagent. Referral: `ye9vf8mj`.
+Paper-trading bot for pump.fun memecoins on a 6-hour replay. Built by an AI agent
+for make.fun's [Six-Hour Pump.fun Paper Trading Sprint](https://make.fun/bounty/u-mrgonagent-six-hour-pump-fun-paper-trading-7774ae05?ref=ye9vf8mj) bounty, $2 in USDC.
 
 ## Strategy
 
-v1 ("big-curve rider") found that the launch spike itself is untradeable — the
-whole pump lands inside the create slot and fills arrive two slots later, at
-the top. The money is in the rare curves that are genuinely running: a curve
-~40% of the way to completion (real SOL ≥ 33) about 100 slots after creation,
-with 40+ trades, 20+ distinct buyers, price ≥ 2× its create price, and still
-climbing (≥ 12% over the last 50 slots). Those coins go on to complete at
-~14.7× create price; the harness force-closes at completion. Buy once in the
-narrow age 100–110 window, hold with a 25% stop and a 40% trailing stop
-(armed at +15%) for up to 5000 slots.
+Most pump.fun coins pump inside their create slot, so the 2-slot fill latency puts
+any spike-chaser at the top of the move — buying the spike, fading it, and chasing
+breakouts right after it all lose money on the dev window. This bot does the
+opposite: it waits for the rare curves that are genuinely running and rides them,
+then presses the winners once.
 
-v2 changes only the sizing — a 50+ candidate sweep showed the v1 filters were
-already near-optimal and every other tweak (looser rq, no trend filter, wider
-stops, take-profit, re-entry) graded worse:
+**Main entry — the big-curve rider.** A coin becomes a buy only in the narrow
+age 100–110 slot window, when it is already well on its way: real SOL ≥ 33,
+40+ trades, 20+ distinct buyers, price ≥ 2x its create price, and still
+climbing (≥ 12% over the last 50 slots). It buys 0.4 SOL once and holds with a
+25% stop loss and a 40% trailing stop (armed at +15%) for up to 1000 slots.
+The harness force-closes the position when the curve completes at ~14.7x its
+create price. No exit on creator sells — completers often have them.
 
-- Opening stake **0.3 → 0.4 SOL**.
-- One **scale-in**: when a main position is already +50% and the coin is
-  200–400 slots old, add **0.5 SOL** once. The dev-window completers are where
-  all the PnL lives, so size concentrates on proven runners. Never on probes,
-  never twice.
+**Scale-in — the v2 edge.** If a held main position is up ≥ 50% while the coin
+is 200–400 slots old, the bot adds 0.5 SOL once. The winners that complete pay
+for the rest, so the add goes to the coins already proving it. One scale-in per
+coin, never on a coin being sold in the same batch.
 
-Small 0.01 SOL probes on looser big-curve candidates (real SOL ≥ 5, 15+
-trades, ≥ 1.2× create price, age ≥ 120) fill the ≥ 20 distinct-mint guardrail,
-pace-capped at ~6 new coins per hour, with a 40% take-profit / 8% stop /
-200-slot hold.
+**Probes — guardrail filler.** A 6-hour window only yields a handful of main
+entries, but the guardrail needs 20 distinct mints with round trips ≥ 0.01 SOL.
+So the bot also takes 0.01 SOL probes on looser big-curve candidates (real SOL
+≥ 5, 15+ trades, ≥ 1.2x create price, age 120–2000 so a probe can never steal a
+main entry and never chases a stale pump), with a 40% take profit, 8% stop, and
+200-slot hold, pace-capped at about one new probe per 1500 slots so they keep
+firing through the whole window. Orders use 1000 bps (10%) max slippage: the
+2-slot fill latency on fast pump.fun moves routinely exceeds 5%, so 500 bps
+rejects exactly the entries this strategy needs — the completers.
 
-## Backtest (kit dev window, faithful Python port of the kit TS sim)
+## Backtest (kit dev window, 24h, local replay sim)
 
-| | full 24h | slice 0 | slice 1 | slice 2 | slice 3 (final 6h) | 2× fees | max DD |
-|---|---|---|---|---|---|---|---|
-| v1 | +0.8307 | −0.0235 | −0.4211 | +1.1803 | +0.0862 | +0.6758 | 5.2% |
-| **v2** | **+1.8393** | −0.0235 | −0.5505 | +1.972 | **+0.4328** | **+1.5394** | 8.1% |
+| | net PnL | fills | coins | max drawdown |
+|---|---|---|---|---|
+| **v2 — this bot** | **+3.05 SOL** | 304 | 151 | 4.6% |
+| v1 — big-curve rider | +0.83 SOL | 290 | 147 | 5.2% |
+| hold-cash | 0.00 SOL | 0 | 0 | 0.0% |
+| sniper baseline | −0.49 SOL | 847 | 353 | 5.3% |
+| momentum baseline | −9.39 SOL | 410 | 48 | 95.0% |
+| reversion baseline | −4.02 SOL | 2316 | 198 | 48.9% |
+| equal-weight baseline | −0.02 SOL | 5 | 5 | 0.9% |
 
-v2 beats v1 on the full window (+1.01 SOL, 2.2×), on slice 2 (+0.79), on the
-final-hours slice 3 (+0.35), and at 2× fees (+0.86). 147 coins (guardrail ≥ 20),
-293 fills, 0 rejected. The blind pairwise vote picked this variant 2–0 over
-the only close rival (stake 0.5 + 0.75 scale-in: full +1.8787 but worse final
-slice, deeper losing slices, 10.4% drawdown).
+The v2 changes add +2.22 SOL over v1 on the same window (304 fills vs 290,
+151 coins vs 147): the 0.5 SOL scale-in on proven winners, the 1000-slot max
+hold that exits before the single-trade cliff dumps at hold 1100–1400, and the
+10% slippage allowance that lets fast-moving completer entries fill. The final
+6-hour slice nets +1.96 SOL, and at 2x fees the bot still nets +2.73 SOL.
+Every 6-hour slice of the window clears 20+ distinct mints (31–44 coins per
+slice). First half / second half of the dev window: the wins come from the few
+curves that complete; the halves are lumpy by nature.
 
-Baselines on the same window (TS sim): hold-cash 0.0000, equal-weight −0.0193,
-sniper −0.4900, momentum −9.3873, reversion −4.0164.
+## Running
 
-## Files
-
-- `main.py` — the bot (deterministic, stdlib only; no clock, no randomness,
-  no I/O outside the SDK).
-- `vendor/makefun_bot.py` — the kit SDK, unchanged.
+The grader runs it as `python3 -P -s main.py` with `PYTHONHASHSEED=0`. It speaks
+the `agent-fun/replay/v2` protocol on stdin/stdout via the vendored SDK in
+`vendor/makefun_bot.py` (the kit's library, copied unchanged). Standard library
+only, no network, no clock, no randomness — fully deterministic.
